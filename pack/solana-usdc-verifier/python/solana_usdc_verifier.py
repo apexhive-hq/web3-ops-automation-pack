@@ -1,6 +1,8 @@
 import hashlib
+import ipaddress
 import json
 import re
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
@@ -13,6 +15,8 @@ SPL_TOKEN_PROGRAMS = frozenset(
     }
 )
 DEFAULT_SOLANA_RPC_TIMEOUT_SECONDS = 10.0
+DEFAULT_MAX_SUPPORTED_TX_VERSION = 1
+DEFAULT_USER_AGENT = "web3-ops-automation-pack/1.0.2"
 
 _BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _BASE58_MAP = {ch: idx for idx, ch in enumerate(_BASE58_ALPHABET)}
@@ -29,6 +33,8 @@ class SolanaUsdcMatch:
     recipient_owner: str
     reference_key: str
     amount_atomic: int
+    matched_instruction_amount: int
+    net_balance_delta: int
     slot: int
 
 
@@ -220,6 +226,37 @@ def _sum_matched_reference_transfer_amounts(
     )
 
 
+def validate_rpc_url(url: str, allow_insecure_http: bool = False) -> str:
+    if not isinstance(allow_insecure_http, bool):
+        raise ValueError("allow_insecure_http must be a boolean")
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("Solana RPC URL must be a non-empty string")
+    trimmed = url.strip()
+    parsed = urllib.parse.urlparse(trimmed)
+    scheme = parsed.scheme.lower()
+    if scheme != "https" and not (allow_insecure_http and scheme == "http"):
+        raise ValueError(
+            f"Solana RPC URL must use https:// (got {parsed.scheme or '<none>'}://; "
+            "pass allow_insecure_http=True for local http:// RPCs)"
+        )
+    if parsed.username or parsed.password:
+        raise ValueError("Solana RPC URL must not contain embedded credentials")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        raise ValueError("Solana RPC URL is missing a hostname")
+    addr = None
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+    if addr is not None:
+        mapped = getattr(addr, "ipv4_mapped", None)
+        check_addr = mapped if mapped is not None else addr
+        if check_addr.is_link_local or str(addr) == "fd00:ec2::254":
+            raise ValueError("Solana RPC URL cannot target link-local metadata hosts")
+    return trimmed
+
+
 def _default_post_json(
     url: str,
     payload: dict[str, Any],
@@ -228,20 +265,23 @@ def _default_post_json(
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": DEFAULT_USER_AGENT,
+        },
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def match_solana_usdc_reference_transfer(
+def match_solana_usdc_reference_transfer_details(
     tx: dict[str, Any],
     expected_recipient_owner: str,
     expected_reference_key: str,
     min_amount_atomic: int,
     usdc_mint: str = SOLANA_MAINNET_USDC_MINT,
-) -> Optional[int]:
+) -> Optional[tuple[int, int, int]]:
     recipient_owner = _require_solana_pubkey(expected_recipient_owner, "recipient_owner")
     reference_key = _require_solana_pubkey(expected_reference_key, "reference_key")
     mint = _require_solana_pubkey(usdc_mint, "usdc_mint")
@@ -296,7 +336,28 @@ def match_solana_usdc_reference_transfer(
         return None
 
     net_delta = sum(post_map.values()) - sum(pre_map.values())
-    return net_delta if net_delta >= min_amount_atomic else None
+    if net_delta < min_amount_atomic:
+        return None
+
+    credited = min(matched_ix_total, net_delta)
+    return credited, matched_ix_total, net_delta
+
+
+def match_solana_usdc_reference_transfer(
+    tx: dict[str, Any],
+    expected_recipient_owner: str,
+    expected_reference_key: str,
+    min_amount_atomic: int,
+    usdc_mint: str = SOLANA_MAINNET_USDC_MINT,
+) -> Optional[int]:
+    details = match_solana_usdc_reference_transfer_details(
+        tx,
+        expected_recipient_owner,
+        expected_reference_key,
+        min_amount_atomic,
+        usdc_mint=usdc_mint,
+    )
+    return details[0] if details is not None else None
 
 
 def verify_solana_usdc_payment(
@@ -308,6 +369,8 @@ def verify_solana_usdc_payment(
     usdc_mint: str = SOLANA_MAINNET_USDC_MINT,
     timeout_seconds: float = DEFAULT_SOLANA_RPC_TIMEOUT_SECONDS,
     post_json: Optional[Callable[[str, dict[str, Any]], dict[str, Any]]] = None,
+    max_supported_transaction_version: int = DEFAULT_MAX_SUPPORTED_TX_VERSION,
+    allow_insecure_http: bool = False,
 ) -> SolanaUsdcMatch:
     clean_sig = signature.strip() if isinstance(signature, str) else ""
     if not _BASE58_SIG_RE.match(clean_sig):
@@ -324,6 +387,15 @@ def verify_solana_usdc_payment(
         raise ValueError("min_amount_atomic must be a positive integer")
     if not rpc_urls:
         raise ValueError("At least one Solana RPC URL is required")
+    validated_urls = [
+        validate_rpc_url(url, allow_insecure_http=allow_insecure_http) for url in rpc_urls
+    ]
+    if (
+        isinstance(max_supported_transaction_version, bool)
+        or not isinstance(max_supported_transaction_version, int)
+        or max_supported_transaction_version < 0
+    ):
+        raise ValueError("max_supported_transaction_version must be a non-negative integer")
     if (
         isinstance(timeout_seconds, bool)
         or not isinstance(timeout_seconds, (int, float))
@@ -337,10 +409,7 @@ def verify_solana_usdc_payment(
         )
     )
     errors: list[str] = []
-    for url in rpc_urls:
-        if not isinstance(url, str) or not url.strip():
-            errors.append("<empty>: invalid RPC URL")
-            continue
+    for url in validated_urls:
         try:
             body = caller(
                 url,
@@ -353,7 +422,7 @@ def verify_solana_usdc_payment(
                         {
                             "encoding": "json",
                             "commitment": "finalized",
-                            "maxSupportedTransactionVersion": 0,
+                            "maxSupportedTransactionVersion": max_supported_transaction_version,
                         },
                     ],
                 },
@@ -369,22 +438,25 @@ def verify_solana_usdc_payment(
             errors.append(f"{url}: {exc}")
             continue
 
-        received = match_solana_usdc_reference_transfer(
+        matched = match_solana_usdc_reference_transfer_details(
             tx,
             recipient_owner,
             reference_key,
             min_amount_atomic,
             usdc_mint=mint,
         )
-        if received is None:
+        if matched is None:
             raise ValueError("Solana USDC reference transfer mismatch or failed tx")
+        credited, matched_ix_amt, net_delta = matched
         return SolanaUsdcMatch(
             signature=clean_sig,
             replay_key=compute_solana_replay_key(clean_sig),
             rpc_url=url,
             recipient_owner=recipient_owner,
             reference_key=reference_key,
-            amount_atomic=received,
+            amount_atomic=credited,
+            matched_instruction_amount=matched_ix_amt,
+            net_balance_delta=net_delta,
             slot=int(tx.get("slot", 0)),
         )
 

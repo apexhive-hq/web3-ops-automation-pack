@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
 export const BASE_MAINNET_USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+export const BASE_MAINNET_CHAIN_ID = 8453;
 export const ERC20_TRANSFER_TOPIC =
   '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 export const DEFAULT_RPC_TIMEOUT_MS = 10_000;
@@ -28,9 +29,11 @@ export interface WatchBaseUsdcOptions {
   minAmountAtomic: bigint;
   rpcUrls: string[];
   usdcContract?: string;
+  expectedChainId?: number;
   expectedSender?: string;
   minConfirmations?: number;
   timeoutMs?: number;
+  allowInsecureHttp?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -42,6 +45,8 @@ export interface BaseUsdcTransferDetail {
 export interface BaseUsdcMatch {
   ok: true;
   txHash: string;
+  chainId: number;
+  replayKey: string;
   rpcUrl: string;
   from: string | null;
   senders: string[];
@@ -54,6 +59,7 @@ export interface BaseUsdcMatch {
 
 export interface RpcFailoverOptions<T> {
   timeoutMs?: number;
+  allowInsecureHttp?: boolean;
   acceptResult?: (result: T) => boolean;
 }
 
@@ -90,6 +96,41 @@ function addressFromTopic(topic: string): string {
   return `0x${topic.slice(-40).toLowerCase()}`;
 }
 
+export function validateRpcUrl(rpcUrl: string, allowInsecureHttp = false): string {
+  if (typeof rpcUrl !== 'string' || rpcUrl.trim().length === 0) {
+    throw new Error('RPC URL must be a non-empty string');
+  }
+  const trimmed = rpcUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid RPC URL: ${rpcUrl}`);
+  }
+  if (parsed.protocol !== 'https:' && !(allowInsecureHttp && parsed.protocol === 'http:')) {
+    throw new Error(
+      `RPC URL must use https:// (got ${parsed.protocol}; pass allowInsecureHttp: true for local http:// RPCs)`
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('RPC URL must not contain embedded credentials');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '').replace(/^\[|\]$/g, '');
+  if (!host) {
+    throw new Error('RPC URL is missing a hostname');
+  }
+  if (
+    host === '169.254.169.254' ||
+    host.startsWith('169.254.') ||
+    host === 'fd00:ec2::254' ||
+    host.startsWith('fe80:') ||
+    host.startsWith('::ffff:a9fe:')
+  ) {
+    throw new Error('RPC URL cannot target link-local metadata hosts');
+  }
+  return trimmed;
+}
+
 export async function rpcCallWithFailover<T>(
   rpcUrls: string[],
   method: string,
@@ -100,21 +141,22 @@ export async function rpcCallWithFailover<T>(
   if (!Array.isArray(rpcUrls) || rpcUrls.length === 0) {
     throw new Error('At least one RPC URL is required');
   }
+  const allowInsecureHttp = options.allowInsecureHttp ?? false;
+  const validatedUrls = rpcUrls.map((u) => validateRpcUrl(u, allowInsecureHttp));
   const timeoutMs = options.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
   if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error('timeoutMs must be a positive finite number');
   }
 
   const errors: string[] = [];
-  for (const rpcUrl of rpcUrls) {
-    if (typeof rpcUrl !== 'string' || rpcUrl.trim().length === 0) {
-      errors.push('<empty>: invalid RPC URL');
-      continue;
-    }
+  for (const rpcUrl of validatedUrls) {
     try {
       const res = await fetchImpl(rpcUrl, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          'user-agent': 'web3-ops-automation-pack/1.0.2'
+        },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
         signal: AbortSignal.timeout(timeoutMs)
       });
@@ -227,6 +269,15 @@ export async function verifyBaseUsdcPayment(
     throw new Error('minAmountAtomic must be a positive bigint');
   }
 
+  const expectedChainId = options.expectedChainId ?? BASE_MAINNET_CHAIN_ID;
+  if (
+    typeof expectedChainId !== 'number' ||
+    !Number.isInteger(expectedChainId) ||
+    expectedChainId < 1
+  ) {
+    throw new Error('expectedChainId must be a positive integer');
+  }
+
   const minConfirmations = options.minConfirmations ?? 2;
   if (
     typeof minConfirmations !== 'number' ||
@@ -237,6 +288,7 @@ export async function verifyBaseUsdcPayment(
   }
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+  const allowInsecureHttp = options.allowInsecureHttp ?? false;
   const fetchImpl = options.fetchImpl ?? fetch;
 
   const { result: receipt, rpcUrl } = await rpcCallWithFailover<RpcReceipt | null>(
@@ -246,12 +298,30 @@ export async function verifyBaseUsdcPayment(
     fetchImpl,
     {
       timeoutMs,
+      allowInsecureHttp,
       acceptResult: (r): r is RpcReceipt => r !== null && r !== undefined && typeof r === 'object'
     }
   );
   if (!receipt) {
     throw new Error('Transaction receipt not found yet');
   }
+
+  const { result: chainHex } = await rpcCallWithFailover<string>(
+    [rpcUrl],
+    'eth_chainId',
+    [],
+    fetchImpl,
+    {
+      timeoutMs,
+      allowInsecureHttp,
+      acceptResult: (val) => typeof val === 'string' && HEX_QUANTITY_RE.test(val.trim())
+    }
+  );
+  const actualChainId = parseStrictHexBigInt(chainHex, 'eth_chainId');
+  if (actualChainId !== BigInt(expectedChainId)) {
+    throw new Error(`Unexpected EVM chainId: expected ${expectedChainId}, got ${actualChainId}`);
+  }
+
   if (typeof receipt.status !== 'string' || receipt.status.toLowerCase() !== '0x1') {
     throw new Error('Transaction reverted on-chain');
   }
@@ -265,6 +335,7 @@ export async function verifyBaseUsdcPayment(
     fetchImpl,
     {
       timeoutMs,
+      allowInsecureHttp,
       acceptResult: (val) => typeof val === 'string' && HEX_QUANTITY_RE.test(val.trim())
     }
   );
@@ -294,6 +365,8 @@ export async function verifyBaseUsdcPayment(
   return {
     ok: true,
     txHash,
+    chainId: expectedChainId,
+    replayKey: computeReplayKey(expectedChainId, txHash),
     rpcUrl,
     from: match.from,
     senders: match.senders,
@@ -306,6 +379,9 @@ export async function verifyBaseUsdcPayment(
 }
 
 export function computeReplayKey(chainId: number, txHash: string): string {
+  if (typeof chainId !== 'number' || !Number.isInteger(chainId) || chainId < 1) {
+    throw new Error('chainId must be a positive integer');
+  }
   return createHash('sha256')
     .update(`${chainId}:${txHash.trim().toLowerCase()}`)
     .digest('hex');

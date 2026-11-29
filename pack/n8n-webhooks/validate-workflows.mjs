@@ -46,8 +46,8 @@ export function validateN8nWorkflowFile(filePath) {
           throw new Error(`Unsafe code pattern matched in ${filePath} (${node.name}): ${pat}`);
         }
       }
-      if (!code.includes('WEBHOOK_HMAC_SECRET')) {
-        throw new Error(`Missing WEBHOOK_HMAC_SECRET verification in ${filePath} (${node.name})`);
+      if (!code.includes('WEBHOOK_HMAC_SECRET') || !code.includes('SECRET.length < 32')) {
+        throw new Error(`Missing 32-char WEBHOOK_HMAC_SECRET verification in ${filePath} (${node.name})`);
       }
       if (!code.includes('x-webhook-timestamp')) {
         throw new Error(`Missing x-webhook-timestamp replay check in ${filePath} (${node.name})`);
@@ -57,6 +57,20 @@ export function validateN8nWorkflowFile(filePath) {
       }
       if (!code.includes('AbortSignal.timeout')) {
         throw new Error(`Missing AbortSignal.timeout on RPC fetch in ${filePath} (${node.name})`);
+      }
+      if (
+        !code.includes('new URL(') ||
+        !code.includes("u.protocol !== 'https:'") ||
+        !code.includes('0xfe80') ||
+        !code.includes('0xfc00') ||
+        !code.includes('0xffff') ||
+        !code.includes('ALLOW_LOOPBACK_WEBHOOK') ||
+        !code.includes('ALLOW_INSECURE_HTTP_RPC') ||
+        code.includes('^https?:\\/\\/')
+      ) {
+        throw new Error(
+          `Missing strict URL/HTTPS/SSRF validation for webhook & RPC URLs in ${filePath} (${node.name})`
+        );
       }
     }
   }

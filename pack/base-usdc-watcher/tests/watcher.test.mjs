@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import {
+  BASE_MAINNET_CHAIN_ID,
   BASE_MAINNET_USDC,
   ERC20_TRANSFER_TOPIC,
   computeReplayKey,
@@ -46,7 +47,7 @@ function startRpcServer(handler) {
   });
 }
 
-test('verifyBaseUsdcPayment fails over from hanging timeout RPC and sums multi-Transfer logs', async () => {
+test('verifyBaseUsdcPayment verifies eth_chainId, fails over on timeout, and sums multi-Transfer logs', async () => {
   const hangingSrv = createServer(() => {
     // Intentionally never respond so AbortSignal.timeout fires
   });
@@ -55,6 +56,10 @@ test('verifyBaseUsdcPayment fails over from hanging timeout RPC and sums multi-T
 
   const healthy = await startRpcServer((body, res) => {
     res.setHeader('content-type', 'application/json');
+    if (body.method === 'eth_chainId') {
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: '0x2105' }));
+      return;
+    }
     if (body.method === 'eth_blockNumber') {
       res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: '0x68' }));
       return;
@@ -92,23 +97,90 @@ test('verifyBaseUsdcPayment fails over from hanging timeout RPC and sums multi-T
     res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: null }));
   });
 
+  const wrongChain = await startRpcServer((body, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (body.method === 'eth_chainId') {
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: '0x1' }));
+      return;
+    }
+    if (body.method === 'eth_blockNumber') {
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: '0x68' }));
+      return;
+    }
+    res.end(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: {
+          status: '0x1',
+          blockNumber: '0x64',
+          logs: [
+            {
+              address: BASE_MAINNET_USDC,
+              topics: [ERC20_TRANSFER_TOPIC, padAddr(SENDER), padAddr(RECIPIENT)],
+              data: padUint(10_000_000n)
+            }
+          ]
+        }
+      })
+    );
+  });
+
   try {
+    // By default, http:// and link-local metadata / credentialed RPC URLs fail closed
+    await assert.rejects(
+      () =>
+        verifyBaseUsdcPayment({
+          txHash: TX_HASH,
+          expectedRecipient: RECIPIENT,
+          minAmountAtomic: 10_000_000n,
+          rpcUrls: [healthy.url]
+        }),
+      /must use https:\/\//
+    );
+    await assert.rejects(
+      () =>
+        verifyBaseUsdcPayment({
+          txHash: TX_HASH,
+          expectedRecipient: RECIPIENT,
+          minAmountAtomic: 10_000_000n,
+          rpcUrls: ['https://169.254.169.254/rpc'],
+          allowInsecureHttp: true
+        }),
+      /metadata/
+    );
+
     const res = await verifyBaseUsdcPayment({
       txHash: TX_HASH,
       expectedRecipient: RECIPIENT,
       minAmountAtomic: 10_000_000n,
       rpcUrls: [`http://127.0.0.1:${hangingPort}`, healthy.url],
       minConfirmations: 2,
-      timeoutMs: 350
+      timeoutMs: 350,
+      allowInsecureHttp: true
     });
     assert.equal(res.ok, true);
+    assert.equal(res.chainId, BASE_MAINNET_CHAIN_ID);
+    assert.equal(res.replayKey, computeReplayKey(8453, TX_HASH));
     assert.equal(res.amountAtomic, 10_000_000n);
     assert.equal(res.confirmations, 5);
     assert.equal(res.from, SENDER);
     assert.deepEqual(res.senders, [SENDER]);
     assert.equal(res.transfers.length, 2);
     assert.equal(res.rpcUrl, healthy.url);
-    assert.equal(computeReplayKey(8453, TX_HASH).length, 64);
+
+    // Wrong eth_chainId (0x1 instead of 0x2105) fails closed
+    await assert.rejects(
+      () =>
+        verifyBaseUsdcPayment({
+          txHash: TX_HASH,
+          expectedRecipient: RECIPIENT,
+          minAmountAtomic: 10_000_000n,
+          rpcUrls: [wrongChain.url],
+          allowInsecureHttp: true
+        }),
+      /Unexpected EVM chainId: expected 8453, got 1/
+    );
 
     await assert.rejects(
       () =>
@@ -116,7 +188,8 @@ test('verifyBaseUsdcPayment fails over from hanging timeout RPC and sums multi-T
           txHash: TX_HASH,
           expectedRecipient: RECIPIENT,
           minAmountAtomic: 25_000_000n,
-          rpcUrls: [healthy.url]
+          rpcUrls: [healthy.url],
+          allowInsecureHttp: true
         }),
       /No matching Base USDC/
     );
@@ -124,6 +197,7 @@ test('verifyBaseUsdcPayment fails over from hanging timeout RPC and sums multi-T
     hangingSrv.closeAllConnections?.();
     await new Promise((r) => hangingSrv.close(() => r()));
     await healthy.close();
+    await wrongChain.close();
   }
 });
 
@@ -155,7 +229,6 @@ test('findMatchingBaseUsdcTransfer handles multi-payer logs without misattributi
   ]);
   assert.equal(multi.amountAtomic, 10_000_000n);
 
-  // Filtering by expectedSender isolates only that payer's contributions
   assert.equal(
     findMatchingBaseUsdcTransfer(receipt, RECIPIENT, 10_000_000n, BASE_MAINNET_USDC, SENDER),
     null
@@ -183,6 +256,9 @@ test('verifyBaseUsdcPayment fails closed on NaN, malformed, missing blockNumber/
   for (const badBlock of ['NaN', '', 'not-hex', '0x12zz', null]) {
     const mockFetch = async (_url, init) => {
       const body = JSON.parse(init.body);
+      if (body.method === 'eth_chainId') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x2105' }), { status: 200 });
+      }
       if (body.method === 'eth_getTransactionReceipt') {
         return new Response(
           JSON.stringify({
@@ -220,7 +296,6 @@ test('verifyBaseUsdcPayment fails closed on NaN, malformed, missing blockNumber/
     );
   }
 
-  // Lagging null receipt on RPC 1 fails over cleanly to RPC 2
   let calls = 0;
   const failoverFetch = async (url, init) => {
     calls += 1;
@@ -228,6 +303,9 @@ test('verifyBaseUsdcPayment fails closed on NaN, malformed, missing blockNumber/
     const body = JSON.parse(init.body);
     if (url.includes('lagging')) {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: null }), { status: 200 });
+    }
+    if (body.method === 'eth_chainId') {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x2105' }), { status: 200 });
     }
     if (body.method === 'eth_blockNumber') {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x66' }), { status: 200 });
@@ -261,9 +339,8 @@ test('verifyBaseUsdcPayment fails closed on NaN, malformed, missing blockNumber/
     fetchImpl: failoverFetch
   });
   assert.equal(okRes.rpcUrl, 'https://healthy-rpc.local');
-  assert.ok(calls >= 3);
+  assert.ok(calls >= 4);
 
-  // NaN / 0 minConfirmations fail closed
   await assert.rejects(
     () =>
       verifyBaseUsdcPayment({
@@ -277,7 +354,6 @@ test('verifyBaseUsdcPayment fails closed on NaN, malformed, missing blockNumber/
     /minConfirmations/
   );
 
-  // Empty recipient rejected before matching
   assert.throws(
     () =>
       findMatchingBaseUsdcTransfer(

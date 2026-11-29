@@ -1,11 +1,15 @@
+import hashlib
 import http.server
 import json
 import threading
 import time
 import unittest
 from base_usdc_watcher import (
+    BASE_MAINNET_CHAIN_ID,
     BASE_MAINNET_USDC,
+    DEFAULT_USER_AGENT,
     ERC20_TRANSFER_TOPIC,
+    compute_replay_key,
     find_matching_base_usdc_transfer,
     parse_strict_hex_int,
     require_non_empty_recipient,
@@ -22,7 +26,7 @@ def _pad_uint(val: int) -> str:
 
 
 class TestBaseUsdcWatcher(unittest.TestCase):
-    def test_failover_and_multi_transfer_sum(self) -> None:
+    def test_failover_chain_id_and_multi_transfer_sum(self) -> None:
         recipient = "0x2222222222222222222222222222222222222222"
         other = "0x3333333333333333333333333333333333333333"
         sender = "0x1111111111111111111111111111111111111111"
@@ -33,6 +37,12 @@ class TestBaseUsdcWatcher(unittest.TestCase):
                 raise ConnectionError("RPC offline")
             if "lagging-rpc" in url:
                 return {"jsonrpc": "2.0", "id": 1, "result": None}
+            if payload["method"] == "eth_chainId":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": "0x1" if "wrong-chain" in url else "0x2105",
+                }
             if payload["method"] == "eth_blockNumber":
                 return {"jsonrpc": "2.0", "id": 1, "result": "0x66"}
             return {
@@ -80,11 +90,24 @@ class TestBaseUsdcWatcher(unittest.TestCase):
             rpc_urls=["https://bad-rpc.local", "https://lagging-rpc.local", "https://good-rpc.local"],
             post_json=fake_post,
         )
+        self.assertEqual(res.chain_id, BASE_MAINNET_CHAIN_ID)
+        expected_key = hashlib.sha256(f"8453:{tx_hash}".encode("utf-8")).hexdigest()
+        self.assertEqual(res.replay_key, expected_key)
+        self.assertEqual(compute_replay_key(8453, tx_hash), expected_key)
         self.assertEqual(res.amount_atomic, 10_000_000)
         self.assertEqual(res.confirmations, 3)
         self.assertEqual(res.sender, sender)
         self.assertEqual(res.senders, (sender,))
         self.assertEqual(res.rpc_url, "https://good-rpc.local")
+
+        with self.assertRaises(ValueError):
+            verify_base_usdc_payment(
+                tx_hash=tx_hash,
+                expected_recipient=recipient,
+                min_amount_atomic=10_000_000,
+                rpc_urls=["https://wrong-chain.local"],
+                post_json=fake_post,
+            )
 
         with self.assertRaises(ValueError):
             verify_base_usdc_payment(
@@ -147,6 +170,8 @@ class TestBaseUsdcWatcher(unittest.TestCase):
 
         for bad_block in ("NaN", "", "0xZZ", None):
             def bad_block_post(_url: str, payload: dict, blk=bad_block) -> dict:
+                if payload["method"] == "eth_chainId":
+                    return {"jsonrpc": "2.0", "id": 1, "result": "0x2105"}
                 if payload["method"] == "eth_blockNumber":
                     return {"jsonrpc": "2.0", "id": 1, "result": "0x68"}
                 return {
@@ -178,10 +203,11 @@ class TestBaseUsdcWatcher(unittest.TestCase):
                     post_json=bad_block_post,
                 )
 
-    def test_http_timeout_failover(self) -> None:
+    def test_http_timeout_failover_and_default_user_agent(self) -> None:
         recipient = "0x2222222222222222222222222222222222222222"
         sender = "0x1111111111111111111111111111111111111111"
         tx_hash = "0x" + "dd" * 32
+        seen_user_agents: list[str] = []
 
         class SlowHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -194,9 +220,12 @@ class TestBaseUsdcWatcher(unittest.TestCase):
 
         class FastHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
+                seen_user_agents.append(str(self.headers.get("User-Agent", "")))
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
-                if body["method"] == "eth_blockNumber":
+                if body["method"] == "eth_chainId":
+                    out = {"jsonrpc": "2.0", "id": 1, "result": "0x2105"}
+                elif body["method"] == "eth_blockNumber":
                     out = {"jsonrpc": "2.0", "id": 1, "result": "0x66"}
                 else:
                     out = {
@@ -237,15 +266,33 @@ class TestBaseUsdcWatcher(unittest.TestCase):
         try:
             slow_url = f"http://127.0.0.1:{slow_srv.server_address[1]}"
             fast_url = f"http://127.0.0.1:{fast_srv.server_address[1]}"
+            with self.assertRaises(ValueError):
+                verify_base_usdc_payment(
+                    tx_hash=tx_hash,
+                    expected_recipient=recipient,
+                    min_amount_atomic=10_000_000,
+                    rpc_urls=[fast_url],
+                )
+            with self.assertRaises(ValueError):
+                verify_base_usdc_payment(
+                    tx_hash=tx_hash,
+                    expected_recipient=recipient,
+                    min_amount_atomic=10_000_000,
+                    rpc_urls=["https://169.254.169.254/rpc"],
+                    allow_insecure_http=True,
+                )
             res = verify_base_usdc_payment(
                 tx_hash=tx_hash,
                 expected_recipient=recipient,
                 min_amount_atomic=10_000_000,
                 rpc_urls=[slow_url, fast_url],
                 timeout_seconds=0.2,
+                allow_insecure_http=True,
             )
             self.assertEqual(res.rpc_url, fast_url)
             self.assertEqual(res.amount_atomic, 10_000_000)
+            self.assertGreaterEqual(len(seen_user_agents), 3)
+            self.assertTrue(all(ua == DEFAULT_USER_AGENT for ua in seen_user_agents))
         finally:
             slow_srv.shutdown()
             fast_srv.shutdown()

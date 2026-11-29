@@ -38,6 +38,7 @@ const INCLUDE = [
   'README.md',
   'LICENSE.txt',
   'docs',
+  'bin',
   'base-usdc-watcher',
   'solana-usdc-verifier',
   'playwright-crypto-qa',
@@ -89,7 +90,8 @@ execFileSync(
     '--test',
     'base-usdc-watcher/tests/watcher.test.mjs',
     'solana-usdc-verifier/tests/verifier.test.mjs',
-    'n8n-webhooks/tests/workflows.test.mjs'
+    'n8n-webhooks/tests/workflows.test.mjs',
+    'bin/tests/verify-cli.test.mjs'
   ],
   { cwd: UNPACK_DIR, stdio: 'inherit' }
 );

@@ -30,10 +30,13 @@ jobs:
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm exec playwright install --with-deps chromium
-      - name: Typecheck, Test & Bundle
+      - name: Typecheck, Test, CLI & Bundle
         working-directory: pack
         run: |
           pnpm run typecheck
           pnpm test
           pnpm run test:python
+          node n8n-webhooks/validate-workflows.mjs
+          node bin/verify.mjs --help
+          pnpm run verify --help
           pnpm run bundle

@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from solana_usdc_verifier import (
+    DEFAULT_USER_AGENT,
     SOLANA_MAINNET_USDC_MINT,
     compute_solana_replay_key,
     decode_base58,
@@ -35,6 +36,7 @@ def _make_tx(
     num_required_signatures=1,
     instructions=None,
     loaded_addresses=None,
+    version=0,
     pre=None,
     post=None,
     omit_instructions=False,
@@ -67,6 +69,7 @@ def _make_tx(
         )
     return {
         "slot": 310000001,
+        "version": version,
         "transaction": {"message": message},
         "meta": {
             "err": None,
@@ -102,14 +105,28 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
         self.assertEqual(encode_base58(b"\x00"), "1")
         self.assertEqual(encode_base58(b"\x00\x00"), "11")
 
-    def test_encoding_json_finalized_and_null_rpc_failover(self) -> None:
+    def test_v1_tx_support_min_amount_cap_and_null_rpc_failover(self) -> None:
         seen_params: list[dict] = []
 
         def fake_post(url: str, payload: dict) -> dict:
             seen_params.append(payload["params"][1])
             if "lagging" in url:
                 return {"jsonrpc": "2.0", "id": 1, "result": None}
-            return {"jsonrpc": "2.0", "id": 1, "result": _make_tx()}
+            return {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": _make_tx(
+                    version=1,
+                    post=[
+                        {
+                            "accountIndex": 2,
+                            "mint": SOLANA_MAINNET_USDC_MINT,
+                            "owner": VAULT,
+                            "uiTokenAmount": {"amount": "51000000", "decimals": 6},
+                        }
+                    ],
+                ),
+            }
 
         res = verify_solana_usdc_payment(
             signature=SIG,
@@ -120,16 +137,19 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
             post_json=fake_post,
         )
         self.assertEqual(res.amount_atomic, 10_000_000)
+        self.assertEqual(res.matched_instruction_amount, 10_000_000)
+        self.assertEqual(res.net_balance_delta, 50_000_000)
         self.assertEqual(res.rpc_url, "https://mock-solana.local")
         self.assertEqual(res.replay_key, compute_solana_replay_key(SIG))
         self.assertEqual(len(seen_params), 2)
         self.assertEqual(seen_params[0]["encoding"], "json")
         self.assertEqual(seen_params[0]["commitment"], "finalized")
+        self.assertGreaterEqual(seen_params[0]["maxSupportedTransactionVersion"], 1)
         self.assertEqual(seen_params[1]["encoding"], "json")
         self.assertEqual(seen_params[1]["commitment"], "finalized")
+        self.assertGreaterEqual(seen_params[1]["maxSupportedTransactionVersion"], 1)
 
     def test_fail_closed_decoy_wrong_dest_empty_ix_and_cross_invoice_replay(self) -> None:
-        # Empty / missing instructions MUST fail-closed
         self.assertIsNone(
             match_solana_usdc_reference_transfer(
                 _make_tx(instructions=[]), VAULT, REF_KEY, 10_000_000
@@ -141,7 +161,6 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
             )
         )
 
-        # 0-amount decoy TransferChecked carrying REF_KEY alongside real payment without REF_KEY MUST fail-closed
         zero_decoy_tx = _make_tx(
             instructions=[
                 {
@@ -160,7 +179,6 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
             match_solana_usdc_reference_transfer(zero_decoy_tx, VAULT, REF_KEY, 10_000_000)
         )
 
-        # Wrong destination ATA carrying REF_KEY alongside real payment without REF_KEY MUST fail-closed
         wrong_dest_tx = _make_tx(
             account_keys=[
                 "Payer111111111111111111111111111111111111111",
@@ -189,7 +207,6 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
             match_solana_usdc_reference_transfer(wrong_dest_tx, VAULT, REF_KEY, 10_000_000)
         )
 
-        # Spoofed reference in Memo instruction while SPL TransferChecked omits REF_KEY MUST fail-closed
         spoofed_tx = _make_tx(
             account_keys=[
                 "Payer111111111111111111111111111111111111111",
@@ -218,7 +235,6 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
             match_solana_usdc_reference_transfer(spoofed_tx, VAULT, REF_KEY, 10_000_000)
         )
 
-        # Signer reference rejected via header.numRequiredSignatures
         self.assertIsNone(
             match_solana_usdc_reference_transfer(
                 _make_tx(
@@ -245,7 +261,6 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
             )
         )
 
-        # Reference equal to vault or mint is rejected fail-closed
         with self.assertRaises(ValueError):
             match_solana_usdc_reference_transfer(_make_tx(), VAULT, VAULT, 10_000_000)
         with self.assertRaises(ValueError):
@@ -253,7 +268,6 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
                 _make_tx(), VAULT, SOLANA_MAINNET_USDC_MINT, 10_000_000
             )
 
-        # SPL Transfer (opcode 3) with valid destination ATA + trailing reference passes
         self.assertEqual(
             match_solana_usdc_reference_transfer(
                 _make_tx(
@@ -272,8 +286,8 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
             10_000_000,
         )
 
-        # v0 loadedAddresses matches reference in TransferChecked
-        v0_tx = _make_tx(
+        v1_tx = _make_tx(
+            version=1,
             account_keys=[
                 "Payer111111111111111111111111111111111111111",
                 "SourceAta11111111111111111111111111111111111",
@@ -292,11 +306,10 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            match_solana_usdc_reference_transfer(v0_tx, VAULT, REF_KEY, 10_000_000),
+            match_solana_usdc_reference_transfer(v1_tx, VAULT, REF_KEY, 10_000_000),
             10_000_000,
         )
 
-        # Cross-invoice double-spend prevention: dual-reference tx yields identical tx-scoped replay_key
         dual_tx = _make_tx(
             account_keys=[
                 "Payer111111111111111111111111111111111111111",
@@ -334,7 +347,6 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
         )
         self.assertEqual(m1.replay_key, m2.replay_key)
 
-        # Self-transfer between two ATAs of same owner => 0 net delta => rejected
         self_tx = _make_tx(
             pre=[
                 {
@@ -369,7 +381,6 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
             match_solana_usdc_reference_transfer(self_tx, VAULT, REF_KEY, 10_000_000)
         )
 
-        # Float atomic string rejected
         float_tx = _make_tx(
             post=[
                 {
@@ -383,7 +394,9 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
         with self.assertRaises(ValueError):
             match_solana_usdc_reference_transfer(float_tx, VAULT, REF_KEY, 1)
 
-    def test_http_timeout_failover(self) -> None:
+    def test_http_timeout_failover_and_default_user_agent(self) -> None:
+        seen_user_agents: list[str] = []
+
         class SlowHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 time.sleep(0.6)
@@ -395,6 +408,7 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
 
         class FastHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
+                seen_user_agents.append(str(self.headers.get("User-Agent", "")))
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 self.send_response(200)
@@ -416,6 +430,23 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
         try:
             slow_url = f"http://127.0.0.1:{slow_srv.server_address[1]}"
             fast_url = f"http://127.0.0.1:{fast_srv.server_address[1]}"
+            with self.assertRaises(ValueError):
+                verify_solana_usdc_payment(
+                    signature=SIG,
+                    expected_recipient_owner=VAULT,
+                    expected_reference_key=REF_KEY,
+                    min_amount_atomic=10_000_000,
+                    rpc_urls=[fast_url],
+                )
+            with self.assertRaises(ValueError):
+                verify_solana_usdc_payment(
+                    signature=SIG,
+                    expected_recipient_owner=VAULT,
+                    expected_reference_key=REF_KEY,
+                    min_amount_atomic=10_000_000,
+                    rpc_urls=["https://169.254.169.254/rpc"],
+                    allow_insecure_http=True,
+                )
             res = verify_solana_usdc_payment(
                 signature=SIG,
                 expected_recipient_owner=VAULT,
@@ -423,9 +454,11 @@ class TestSolanaUsdcVerifier(unittest.TestCase):
                 min_amount_atomic=10_000_000,
                 rpc_urls=[slow_url, fast_url],
                 timeout_seconds=0.2,
+                allow_insecure_http=True,
             )
             self.assertEqual(res.rpc_url, fast_url)
             self.assertEqual(res.amount_atomic, 10_000_000)
+            self.assertEqual(seen_user_agents, [DEFAULT_USER_AGENT])
         finally:
             slow_srv.shutdown()
             fast_srv.shutdown()

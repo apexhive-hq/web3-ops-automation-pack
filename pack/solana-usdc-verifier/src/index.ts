@@ -6,6 +6,7 @@ export const SPL_TOKEN_PROGRAMS = new Set([
   'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
 ]);
 export const DEFAULT_SOLANA_RPC_TIMEOUT_MS = 10_000;
+export const DEFAULT_MAX_SUPPORTED_TX_VERSION = 1;
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const BASE58_MAP = new Map<string, number>(
@@ -43,6 +44,7 @@ export interface SolanaLoadedAddresses {
 
 export interface SolanaTransactionResult {
   slot: number;
+  version?: number | 'legacy';
   transaction: {
     message: {
       header?: {
@@ -70,8 +72,16 @@ export interface VerifySolanaUsdcOptions {
   minAmountAtomic: bigint;
   rpcUrls: string[];
   usdcMint?: string;
+  maxSupportedTransactionVersion?: number;
   timeoutMs?: number;
+  allowInsecureHttp?: boolean;
   fetchImpl?: typeof fetch;
+}
+
+export interface SolanaUsdcMatchDetails {
+  amountAtomic: bigint;
+  matchedInstructionAmount: bigint;
+  netBalanceDelta: bigint;
 }
 
 export interface SolanaUsdcMatch {
@@ -82,6 +92,8 @@ export interface SolanaUsdcMatch {
   recipientOwner: string;
   referenceKey: string;
   amountAtomic: bigint;
+  matchedInstructionAmount: bigint;
+  netBalanceDelta: bigint;
   slot: number;
 }
 
@@ -319,13 +331,13 @@ export function computeSolanaReplayKey(signature: string): string {
     .digest('hex');
 }
 
-export function matchSolanaUsdcReferenceTransfer(
+export function matchSolanaUsdcReferenceTransferDetails(
   tx: SolanaTransactionResult,
   expectedRecipientOwner: string,
   expectedReferenceKey: string,
   minAmountAtomic: bigint,
   usdcMint: string = SOLANA_MAINNET_USDC_MINT
-): bigint | null {
+): SolanaUsdcMatchDetails | null {
   const recipientOwner = requireSolanaPubkey(expectedRecipientOwner, 'recipientOwner');
   const referenceKey = requireSolanaPubkey(expectedReferenceKey, 'referenceKey');
   const mint = requireSolanaPubkey(usdcMint, 'usdcMint');
@@ -373,14 +385,14 @@ export function matchSolanaUsdcReferenceTransfer(
     }
   }
 
-  const matchedInstructionTotal = sumMatchedReferenceTransferAmounts(
+  const matchedInstructionAmount = sumMatchedReferenceTransferAmounts(
     tx,
     keys,
     referenceKey,
     mint,
     validRecipientDestKeys
   );
-  if (matchedInstructionTotal < minAmountAtomic) {
+  if (matchedInstructionAmount < minAmountAtomic) {
     return null;
   }
 
@@ -393,8 +405,71 @@ export function matchSolanaUsdcReferenceTransfer(
     postTotal += amt;
   }
 
-  const netDelta = postTotal - preTotal;
-  return netDelta >= minAmountAtomic ? netDelta : null;
+  const netBalanceDelta = postTotal - preTotal;
+  if (netBalanceDelta < minAmountAtomic) {
+    return null;
+  }
+
+  // Cap credited amount at min(matchedInstructionAmount, netBalanceDelta) so unrelated vault deposits cannot inflate invoice amount.
+  const amountAtomic =
+    matchedInstructionAmount < netBalanceDelta ? matchedInstructionAmount : netBalanceDelta;
+  return {
+    amountAtomic,
+    matchedInstructionAmount,
+    netBalanceDelta
+  };
+}
+
+export function matchSolanaUsdcReferenceTransfer(
+  tx: SolanaTransactionResult,
+  expectedRecipientOwner: string,
+  expectedReferenceKey: string,
+  minAmountAtomic: bigint,
+  usdcMint: string = SOLANA_MAINNET_USDC_MINT
+): bigint | null {
+  const details = matchSolanaUsdcReferenceTransferDetails(
+    tx,
+    expectedRecipientOwner,
+    expectedReferenceKey,
+    minAmountAtomic,
+    usdcMint
+  );
+  return details ? details.amountAtomic : null;
+}
+
+export function validateSolanaRpcUrl(rpcUrl: string, allowInsecureHttp = false): string {
+  if (typeof rpcUrl !== 'string' || rpcUrl.trim().length === 0) {
+    throw new Error('Solana RPC URL must be a non-empty string');
+  }
+  const trimmed = rpcUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid Solana RPC URL: ${rpcUrl}`);
+  }
+  if (parsed.protocol !== 'https:' && !(allowInsecureHttp && parsed.protocol === 'http:')) {
+    throw new Error(
+      `Solana RPC URL must use https:// (got ${parsed.protocol}; pass allowInsecureHttp: true for local http:// RPCs)`
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Solana RPC URL must not contain embedded credentials');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '').replace(/^\[|\]$/g, '');
+  if (!host) {
+    throw new Error('Solana RPC URL is missing a hostname');
+  }
+  if (
+    host === '169.254.169.254' ||
+    host.startsWith('169.254.') ||
+    host === 'fd00:ec2::254' ||
+    host.startsWith('fe80:') ||
+    host.startsWith('::ffff:a9fe:')
+  ) {
+    throw new Error('Solana RPC URL cannot target link-local metadata hosts');
+  }
+  return trimmed;
 }
 
 export async function verifySolanaUsdcPayment(
@@ -416,6 +491,18 @@ export async function verifySolanaUsdcPayment(
   if (!Array.isArray(options.rpcUrls) || options.rpcUrls.length === 0) {
     throw new Error('At least one Solana RPC URL is required');
   }
+  const allowInsecureHttp = options.allowInsecureHttp ?? false;
+  const validatedUrls = options.rpcUrls.map((u) => validateSolanaRpcUrl(u, allowInsecureHttp));
+
+  const maxSupportedTransactionVersion =
+    options.maxSupportedTransactionVersion ?? DEFAULT_MAX_SUPPORTED_TX_VERSION;
+  if (
+    typeof maxSupportedTransactionVersion !== 'number' ||
+    !Number.isInteger(maxSupportedTransactionVersion) ||
+    maxSupportedTransactionVersion < 0
+  ) {
+    throw new Error('maxSupportedTransactionVersion must be a non-negative integer');
+  }
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_SOLANA_RPC_TIMEOUT_MS;
   if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -425,17 +512,16 @@ export async function verifySolanaUsdcPayment(
   const fetchImpl = options.fetchImpl ?? fetch;
   const errors: string[] = [];
 
-  for (const rpcUrl of options.rpcUrls) {
-    if (typeof rpcUrl !== 'string' || rpcUrl.trim().length === 0) {
-      errors.push('<empty>: invalid RPC URL');
-      continue;
-    }
+  for (const rpcUrl of validatedUrls) {
 
     let txResult: SolanaTransactionResult | null = null;
     try {
       const res = await fetchImpl(rpcUrl, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          'user-agent': 'web3-ops-automation-pack/1.0.2'
+        },
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 1,
@@ -445,7 +531,7 @@ export async function verifySolanaUsdcPayment(
             {
               encoding: 'json',
               commitment: 'finalized',
-              maxSupportedTransactionVersion: 0
+              maxSupportedTransactionVersion
             }
           ]
         }),
@@ -473,14 +559,14 @@ export async function verifySolanaUsdcPayment(
       continue;
     }
 
-    const amountAtomic = matchSolanaUsdcReferenceTransfer(
+    const matched = matchSolanaUsdcReferenceTransferDetails(
       txResult,
       recipientOwner,
       referenceKey,
       options.minAmountAtomic,
       usdcMint
     );
-    if (amountAtomic === null) {
+    if (!matched) {
       throw new Error('Solana USDC reference transfer mismatch or failed tx');
     }
 
@@ -491,7 +577,9 @@ export async function verifySolanaUsdcPayment(
       rpcUrl,
       recipientOwner,
       referenceKey,
-      amountAtomic,
+      amountAtomic: matched.amountAtomic,
+      matchedInstructionAmount: matched.matchedInstructionAmount,
+      netBalanceDelta: matched.netBalanceDelta,
       slot: txResult.slot
     };
   }

@@ -59,6 +59,7 @@ function makeTxResult(opts = {}) {
     ],
     numRequiredSignatures = 1,
     loadedAddresses = undefined,
+    version = 0,
     pre = [
       {
         accountIndex: 2,
@@ -88,6 +89,7 @@ function makeTxResult(opts = {}) {
         ];
   return {
     slot: 310000001,
+    version,
     transaction: {
       message: {
         header: { numRequiredSignatures },
@@ -112,7 +114,7 @@ test('canonical Base58 decode/encode handles leading zero bytes cleanly', () => 
   assert.equal(encodeBase58(decodeBase58('1123456789ABCDEFGHJKLMNPQRSTUVWXYZ')), '1123456789ABCDEFGHJKLMNPQRSTUVWXYZ');
 });
 
-test('verifySolanaUsdcPayment enforces encoding=json, commitment=finalized, AbortSignal.timeout, and null RPC failover', async () => {
+test('verifySolanaUsdcPayment defaults to maxSupportedTransactionVersion >= 1, handles v1 txs, and caps credited amount at min(ix, delta)', async () => {
   const seenParams = [];
   const mockFetch = async (url, init) => {
     assert.ok(init.signal instanceof AbortSignal);
@@ -130,7 +132,18 @@ test('verifySolanaUsdcPayment enforces encoding=json, commitment=finalized, Abor
       JSON.stringify({
         jsonrpc: '2.0',
         id: 1,
-        result: makeTxResult()
+        result: makeTxResult({
+          version: 1,
+          // Unrelated extra 40_000_000n deposited into the same vault in the same tx without REF_KEY
+          post: [
+            {
+              accountIndex: 2,
+              mint: SOLANA_MAINNET_USDC_MINT,
+              owner: VAULT,
+              uiTokenAmount: { amount: '51000000', decimals: 6 }
+            }
+          ]
+        })
       }),
       { status: 200, headers: { 'content-type': 'application/json' } }
     );
@@ -147,13 +160,17 @@ test('verifySolanaUsdcPayment enforces encoding=json, commitment=finalized, Abor
 
   assert.equal(match.ok, true);
   assert.equal(match.amountAtomic, 10_000_000n);
+  assert.equal(match.matchedInstructionAmount, 10_000_000n);
+  assert.equal(match.netBalanceDelta, 50_000_000n);
   assert.equal(match.rpcUrl, 'https://healthy-solana-rpc.local');
   assert.equal(match.replayKey, computeSolanaReplayKey(SIG));
   assert.equal(seenParams.length, 2);
   assert.equal(seenParams[0].params[1].encoding, 'json');
   assert.equal(seenParams[0].params[1].commitment, 'finalized');
+  assert.ok(seenParams[0].params[1].maxSupportedTransactionVersion >= 1);
   assert.equal(seenParams[1].params[1].encoding, 'json');
   assert.equal(seenParams[1].params[1].commitment, 'finalized');
+  assert.ok(seenParams[1].params[1].maxSupportedTransactionVersion >= 1);
 });
 
 test('verifySolanaUsdcPayment fails over on hanging HTTP timeout RPC', async () => {
@@ -170,6 +187,7 @@ test('verifySolanaUsdcPayment fails over on hanging HTTP timeout RPC', async () 
       const body = JSON.parse(raw);
       assert.equal(body.params[1].encoding, 'json');
       assert.equal(body.params[1].commitment, 'finalized');
+      assert.ok(body.params[1].maxSupportedTransactionVersion >= 1);
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: makeTxResult() }));
     });
@@ -178,13 +196,38 @@ test('verifySolanaUsdcPayment fails over on hanging HTTP timeout RPC', async () 
   const healthyUrl = `http://127.0.0.1:${healthySrv.address().port}`;
 
   try {
+    await assert.rejects(
+      () =>
+        verifySolanaUsdcPayment({
+          signature: SIG,
+          expectedRecipientOwner: VAULT,
+          expectedReferenceKey: REF_KEY,
+          minAmountAtomic: 10_000_000n,
+          rpcUrls: [healthyUrl]
+        }),
+      /must use https:\/\//
+    );
+    await assert.rejects(
+      () =>
+        verifySolanaUsdcPayment({
+          signature: SIG,
+          expectedRecipientOwner: VAULT,
+          expectedReferenceKey: REF_KEY,
+          minAmountAtomic: 10_000_000n,
+          rpcUrls: ['https://169.254.169.254/rpc'],
+          allowInsecureHttp: true
+        }),
+      /metadata/
+    );
+
     const match = await verifySolanaUsdcPayment({
       signature: SIG,
       expectedRecipientOwner: VAULT,
       expectedReferenceKey: REF_KEY,
       minAmountAtomic: 10_000_000n,
       rpcUrls: [hangingUrl, healthyUrl],
-      timeoutMs: 350
+      timeoutMs: 350,
+      allowInsecureHttp: true
     });
     assert.equal(match.rpcUrl, healthyUrl);
     assert.equal(match.amountAtomic, 10_000_000n);
@@ -197,7 +240,6 @@ test('verifySolanaUsdcPayment fails over on hanging HTTP timeout RPC', async () 
 });
 
 test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination spoof, empty instructions, and cross-invoice replayKey', async () => {
-  // Empty instructions MUST fail-closed
   assert.equal(
     matchSolanaUsdcReferenceTransfer(makeTxResult({ instructions: [] }), VAULT, REF_KEY, 10_000_000n),
     null
@@ -207,17 +249,16 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
     null
   );
 
-  // 0-amount decoy TransferChecked carrying REF_KEY alongside real payment without REF_KEY MUST fail-closed
   const zeroDecoyTx = makeTxResult({
     instructions: [
       {
         programIdIndex: 5,
-        accounts: [1, 3, 2, 0], // Real 10M USDC payment WITHOUT REF_KEY
+        accounts: [1, 3, 2, 0],
         data: VALID_TRANSFER_CHECKED_DATA
       },
       {
         programIdIndex: 5,
-        accounts: [1, 3, 2, 0, 6], // 0-amount decoy WITH REF_KEY
+        accounts: [1, 3, 2, 0, 6],
         data: ZERO_TRANSFER_CHECKED_DATA
       }
     ]
@@ -227,7 +268,6 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
     null
   );
 
-  // Wrong destination ATA (attacker ATA) carrying REF_KEY alongside real payment without REF_KEY MUST fail-closed
   const wrongDestTx = makeTxResult({
     accountKeys: [
       'Payer111111111111111111111111111111111111111',
@@ -242,12 +282,12 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
     instructions: [
       {
         programIdIndex: 5,
-        accounts: [1, 3, 2, 0], // Real 10M USDC to VAULT ATA without REF_KEY
+        accounts: [1, 3, 2, 0],
         data: VALID_TRANSFER_CHECKED_DATA
       },
       {
         programIdIndex: 5,
-        accounts: [1, 3, 7, 0, 6], // 10M TransferChecked to ATTACKER_ATA with REF_KEY
+        accounts: [1, 3, 7, 0, 6],
         data: VALID_TRANSFER_CHECKED_DATA
       }
     ]
@@ -257,7 +297,6 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
     null
   );
 
-  // Spoofed reference in an unrelated Memo instruction alongside an SPL TransferChecked without REF_KEY MUST fail-closed
   const spoofedMemoTx = makeTxResult({
     accountKeys: [
       'Payer111111111111111111111111111111111111111',
@@ -287,7 +326,6 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
     null
   );
 
-  // Reference appearing as header signer is rejected
   const signerRefTx = makeTxResult({
     accountKeys: [
       REF_KEY,
@@ -311,7 +349,6 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
     null
   );
 
-  // Missing reference fails closed
   const missingRefTx = makeTxResult({
     accountKeys: [
       'Payer111111111111111111111111111111111111111',
@@ -328,7 +365,6 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
     null
   );
 
-  // Reference equal to vault or mint is rejected fail-closed
   assert.throws(
     () => matchSolanaUsdcReferenceTransfer(makeTxResult(), VAULT, VAULT, 10_000_000n),
     /must be distinct/
@@ -344,7 +380,6 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
     /must be distinct/
   );
 
-  // Unchecked SPL Transfer (opcode 3) with valid destination ATA + trailing reference passes
   const transferOpcodeTx = makeTxResult({
     instructions: [
       {
@@ -359,8 +394,8 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
     10_000_000n
   );
 
-  // v0 loadedAddresses (writable/readonly) matches reference inside TransferChecked accounts
-  const v0Tx = makeTxResult({
+  const v1Tx = makeTxResult({
+    version: 1,
     accountKeys: [
       'Payer111111111111111111111111111111111111111',
       'SourceAta11111111111111111111111111111111111',
@@ -379,11 +414,10 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
     ]
   });
   assert.equal(
-    matchSolanaUsdcReferenceTransfer(v0Tx, VAULT, REF_KEY, 10_000_000n),
+    matchSolanaUsdcReferenceTransfer(v1Tx, VAULT, REF_KEY, 10_000_000n),
     10_000_000n
   );
 
-  // Cross-invoice double-spend prevention: 1 tx carrying 2 references produces the exact same tx-scoped replayKey
   const dualRefTx = makeTxResult({
     accountKeys: [
       'Payer111111111111111111111111111111111111111',
@@ -423,7 +457,6 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
   });
   assert.equal(m1.replayKey, m2.replayKey);
 
-  // Self-transfer between two ATAs of same owner has 0 net delta -> rejected
   const selfTransferTx = makeTxResult({
     pre: [
       {
@@ -459,7 +492,6 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
     null
   );
 
-  // Exact BigInt precision above Number.MAX_SAFE_INTEGER
   const largeDeltaTx = makeTxResult({
     instructions: [
       {
@@ -490,7 +522,6 @@ test('matchSolanaUsdcReferenceTransfer blocks 0-amount decoy, wrong-destination 
     9007199254740993n
   );
 
-  // Non-integer float string fails closed
   const floatTx = makeTxResult({
     post: [
       {
