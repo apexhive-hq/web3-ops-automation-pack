@@ -33,7 +33,9 @@ const match = await verifyBaseUsdcPayment({
 ```
 
 ## 2. Solana USDC Reference Verifier (Python 3.12+)
+Run Python modules directly with `PYTHONPATH=.` inside `pack/solana-usdc-verifier/python` (or `pack/base-usdc-watcher/python`):
 ```python
+# cd pack/solana-usdc-verifier/python && PYTHONPATH=. python your_script.py
 from solana_usdc_verifier import verify_solana_usdc_payment
 
 # Always generate a fresh, one-time reference Keypair per invoice and persist res.replay_key

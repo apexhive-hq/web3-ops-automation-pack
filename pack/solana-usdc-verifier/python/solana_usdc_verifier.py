@@ -16,7 +16,7 @@ SPL_TOKEN_PROGRAMS = frozenset(
 )
 DEFAULT_SOLANA_RPC_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_SUPPORTED_TX_VERSION = 1
-DEFAULT_USER_AGENT = "web3-ops-automation-pack/1.0.2"
+DEFAULT_USER_AGENT = "web3-ops-automation-pack/1.0.3"
 
 _BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _BASE58_MAP = {ch: idx for idx, ch in enumerate(_BASE58_ALPHABET)}

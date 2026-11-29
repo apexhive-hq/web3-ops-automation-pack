@@ -5,6 +5,7 @@ export const BASE_MAINNET_CHAIN_ID = 8453;
 export const ERC20_TRANSFER_TOPIC =
   '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 export const DEFAULT_RPC_TIMEOUT_MS = 10_000;
+export const DEFAULT_USER_AGENT = 'web3-ops-automation-pack/1.0.3';
 
 const HEX_QUANTITY_RE = /^0x[0-9a-fA-F]+$/;
 const TOPIC_WORD_RE = /^0x[0-9a-fA-F]{64}$/;
@@ -155,7 +156,7 @@ export async function rpcCallWithFailover<T>(
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'user-agent': 'web3-ops-automation-pack/1.0.2'
+          'user-agent': DEFAULT_USER_AGENT
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
         signal: AbortSignal.timeout(timeoutMs)

@@ -1,6 +1,6 @@
 {
   "name": "web3-ops-automation-pack",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "license": "MIT",
   "description": "Standalone TypeScript (Node.js >= 22.18 LTS) & Python 3.12+ Web3 ops utilities: Base USDC watcher, Solana USDC verifier, Playwright crypto QA harness, HMAC-authenticated n8n webhook templates, and read-only verify CLI.",
   "private": true,

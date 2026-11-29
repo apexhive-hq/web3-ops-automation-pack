@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 function resolvePythonBin() {
@@ -29,6 +29,13 @@ const SHA_PATH = join(DIST_DIR, `${ZIP_NAME}.sha256`);
 
 rmSync(STAGE_DIR, { recursive: true, force: true });
 rmSync(UNPACK_DIR, { recursive: true, force: true });
+if (existsSync(DIST_DIR)) {
+  for (const entry of readdirSync(DIST_DIR)) {
+    if (/^web3-ops-automation-pack-v.*\.zip(\.sha256)?$/.test(entry) && entry !== ZIP_NAME && entry !== `${ZIP_NAME}.sha256`) {
+      rmSync(join(DIST_DIR, entry), { force: true });
+    }
+  }
+}
 mkdirSync(STAGE_DIR, { recursive: true });
 mkdirSync(UNPACK_DIR, { recursive: true });
 

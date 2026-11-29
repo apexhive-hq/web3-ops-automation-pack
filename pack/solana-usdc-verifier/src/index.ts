@@ -7,6 +7,7 @@ export const SPL_TOKEN_PROGRAMS = new Set([
 ]);
 export const DEFAULT_SOLANA_RPC_TIMEOUT_MS = 10_000;
 export const DEFAULT_MAX_SUPPORTED_TX_VERSION = 1;
+export const DEFAULT_USER_AGENT = 'web3-ops-automation-pack/1.0.3';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const BASE58_MAP = new Map<string, number>(
@@ -520,7 +521,7 @@ export async function verifySolanaUsdcPayment(
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'user-agent': 'web3-ops-automation-pack/1.0.2'
+          'user-agent': DEFAULT_USER_AGENT
         },
         body: JSON.stringify({
           jsonrpc: '2.0',

@@ -13,7 +13,7 @@ ERC20_TRANSFER_TOPIC = (
     "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 )
 DEFAULT_RPC_TIMEOUT_SECONDS = 10.0
-DEFAULT_USER_AGENT = "web3-ops-automation-pack/1.0.2"
+DEFAULT_USER_AGENT = "web3-ops-automation-pack/1.0.3"
 
 _ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
 _TX_RE = re.compile(r"^0x[0-9a-f]{64}$")
